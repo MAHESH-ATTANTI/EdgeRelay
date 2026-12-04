@@ -1,11 +1,13 @@
 import hashlib
 import os
 import re
+import secrets
 import sqlite3
 import uuid
 from contextlib import asynccontextmanager
 from pathlib import Path
-from fastapi import FastAPI, File, Form, HTTPException, UploadFile
+from fastapi import Depends, FastAPI, File, Form, HTTPException, UploadFile
+from app.security import bearer_scheme, require_admin
 from fastapi.responses import FileResponse 
 
 BASE_DIR = Path(__file__).resolve().parent
@@ -26,6 +28,34 @@ def get_db():
     connection = sqlite3.connect(DB_PATH)
     connection.row_factory = sqlite3.Row
     return connection
+
+
+def require_node(credentials=Depends(bearer_scheme)):
+    if credentials is None:
+        raise HTTPException(
+            status_code=401,
+            detail="Missing node credentials",
+            headers={"WWW-Authenticate": "Bearer"},
+        )
+
+    token_hash = hashlib.sha256(
+        credentials.credentials.encode("utf-8")
+    ).hexdigest()
+
+    with get_db() as conn:
+        node = conn.execute(
+            "SELECT id FROM edge_nodes WHERE token_hash = ?",
+            (token_hash,),
+        ).fetchone()
+
+    if node is None:
+        raise HTTPException(
+            status_code=401,
+            detail="Invalid node credentials",
+            headers={"WWW-Authenticate": "Bearer"},
+        )
+
+    return node["id"]
 def init_db():
     STORAGE_DIR.mkdir(parents=True, exist_ok=True)
 
@@ -53,6 +83,26 @@ def init_db():
                 last_seen TEXT,
                 created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
             )
+        """)
+
+        # Safely migrate existing databases for node authentication.
+        edge_node_columns = {
+            row["name"]
+            for row in connection.execute(
+                "PRAGMA table_info(edge_nodes)"
+            ).fetchall()
+        }
+
+        if "token_hash" not in edge_node_columns:
+            connection.execute(
+                "ALTER TABLE edge_nodes ADD COLUMN token_hash TEXT"
+            )
+
+        connection.execute("""
+            CREATE UNIQUE INDEX IF NOT EXISTS
+            idx_edge_nodes_token_hash
+            ON edge_nodes(token_hash)
+            WHERE token_hash IS NOT NULL
         """)
 
         connection.execute("""
@@ -100,7 +150,7 @@ def health_check():
     return {"status": "healthy"}
 
 
-@app.post("/releases", status_code=201)
+@app.post("/releases", status_code=201, dependencies=[Depends(require_admin)])
 async def create_release(
     name: str = Form(...),
     version: str = Form(...),
@@ -184,7 +234,7 @@ async def create_release(
         await package.close()
 
 
-@app.get("/releases")
+@app.get("/releases", dependencies=[Depends(require_admin)])
 def list_releases():
     with get_db() as connection:
         rows = connection.execute(
@@ -199,7 +249,7 @@ def list_releases():
     return {"count": len(rows), "releases": [dict(row) for row in rows]}
 
 
-@app.get("/releases/{release_id}")
+@app.get("/releases/{release_id}", dependencies=[Depends(require_admin)])
 def get_release(release_id: int):
     with get_db() as connection:
         row = connection.execute(
@@ -215,7 +265,7 @@ def get_release(release_id: int):
         raise HTTPException(404, "Release not found")
 
     return dict(row)
-@app.get("/releases/{release_id}/download")
+@app.get("/releases/{release_id}/download", dependencies=[Depends(require_admin)])
 def download_release(release_id: int):
     with get_db() as conn:
         release = conn.execute(
@@ -236,7 +286,7 @@ def download_release(release_id: int):
         media_type="application/octet-stream",
         filename=release["filename"],
     )
-@app.get("/releases/{release_id}/verify")
+@app.get("/releases/{release_id}/verify", dependencies=[Depends(require_admin)])
 def verify_release(release_id: int):
     with get_db() as conn:
         release = conn.execute(
@@ -268,7 +318,7 @@ def verify_release(release_id: int):
         "actual_sha256": actual_checksum,
         "integrity_verified": actual_checksum == expected_checksum,
     }
-@app.post("/nodes", status_code=201)
+@app.post("/nodes", status_code=201, dependencies=[Depends(require_admin)])
 def register_node(name: str = Form(...)):
     name = name.strip()
 
@@ -277,6 +327,10 @@ def register_node(name: str = Form(...)):
             status_code=400,
             detail="Node name must be between 1 and 100 characters",
         )
+
+    # Generate a unique secret for this edge node.
+    node_token = secrets.token_urlsafe(32)
+    token_hash = hashlib.sha256(node_token.encode("utf-8")).hexdigest()
 
     with get_db() as conn:
         existing = conn.execute(
@@ -291,29 +345,75 @@ def register_node(name: str = Form(...)):
             )
 
         cursor = conn.execute(
-            "INSERT INTO edge_nodes (name) VALUES (?)",
-            (name,),
+            "INSERT INTO edge_nodes (name, token_hash) VALUES (?, ?)",
+            (name, token_hash),
         )
 
         node_id = cursor.lastrowid
 
         node = conn.execute(
-            "SELECT * FROM edge_nodes WHERE id = ?",
+            """
+            SELECT id, name, status, last_seen, created_at
+            FROM edge_nodes
+            WHERE id = ?
+            """,
             (node_id,),
         ).fetchone()
 
-    return dict(node)
+    # The raw token is returned only once during registration.
+    return {
+        **dict(node),
+        "node_token": node_token,
+    }
 
 
-@app.get("/nodes")
+@app.post(
+    "/nodes/{node_id}/rotate-token",
+    dependencies=[Depends(require_admin)],
+)
+def rotate_node_token(node_id: int):
+    # Generate a new secure token.
+    node_token = secrets.token_urlsafe(32)
+    token_hash = hashlib.sha256(node_token.encode("utf-8")).hexdigest()
+
+    with get_db() as conn:
+        node = conn.execute(
+            "SELECT id FROM edge_nodes WHERE id = ?",
+            (node_id,),
+        ).fetchone()
+
+        if node is None:
+            raise HTTPException(
+                status_code=404,
+                detail="Edge node not found",
+            )
+
+        conn.execute(
+            "UPDATE edge_nodes SET token_hash = ? WHERE id = ?",
+            (token_hash, node_id),
+        )
+
+    # Return the raw token only once.
+    return {
+        "message": "Node token rotated successfully",
+        "node_id": node_id,
+        "node_token": node_token,
+    }
+
+
+@app.get("/nodes", dependencies=[Depends(require_admin)])
 def list_nodes():
     with get_db() as conn:
         nodes = conn.execute(
-            "SELECT * FROM edge_nodes ORDER BY id"
+            """
+            SELECT id, name, status, last_seen, created_at
+            FROM edge_nodes
+            ORDER BY id
+            """
         ).fetchall()
 
     return [dict(node) for node in nodes]
-@app.post("/delivery-jobs", status_code=201)
+@app.post("/delivery-jobs", status_code=201, dependencies=[Depends(require_admin)])
 def create_delivery_job(
     release_id: int = Form(...),
     edge_node_id: int = Form(...),
@@ -371,7 +471,7 @@ def create_delivery_job(
     return dict(job)
 
 
-@app.get("/delivery-jobs")
+@app.get("/delivery-jobs", dependencies=[Depends(require_admin)])
 def list_delivery_jobs():
     with get_db() as conn:
         jobs = conn.execute(
@@ -390,7 +490,7 @@ def list_delivery_jobs():
         ).fetchall()
 
     return [dict(job) for job in jobs]
-@app.patch("/nodes/{node_id}/status")
+@app.patch("/nodes/{node_id}/status", dependencies=[Depends(require_admin)])
 def update_node_status(
     node_id: int,
     status: str = Form(...),
@@ -452,7 +552,15 @@ def update_node_status(
         "recovered_jobs": recovered_jobs,
     }
 @app.post("/nodes/{node_id}/heartbeat")
-def node_heartbeat(node_id: int):
+def node_heartbeat(
+    node_id: int,
+    authenticated_node_id: int = Depends(require_node),
+):
+    if node_id != authenticated_node_id:
+        raise HTTPException(
+            status_code=403,
+            detail="Node credentials do not match the requested node",
+        )
 
     with get_db() as conn:
         node = conn.execute(
@@ -494,7 +602,11 @@ def node_heartbeat(node_id: int):
         recovered_jobs = cursor.rowcount
 
         updated_node = conn.execute(
-            "SELECT * FROM edge_nodes WHERE id = ?",
+            """
+            SELECT id, name, status, last_seen, created_at
+            FROM edge_nodes
+            WHERE id = ?
+            """,
             (node_id,),
         ).fetchone()
 
@@ -506,7 +618,15 @@ def node_heartbeat(node_id: int):
 
 
 @app.get("/nodes/{node_id}/pending-jobs")
-def get_pending_jobs(node_id: int):
+def get_pending_jobs(
+    node_id: int,
+    authenticated_node_id: int = Depends(require_node),
+):
+    if node_id != authenticated_node_id:
+        raise HTTPException(
+            status_code=403,
+            detail="Node credentials do not match the requested node",
+        )
     with get_db() as conn:
         node = conn.execute(
             "SELECT * FROM edge_nodes WHERE id = ?",
@@ -550,7 +670,10 @@ def get_pending_jobs(node_id: int):
 
     return [dict(job) for job in jobs]
 @app.get("/delivery-jobs/{job_id}/download")
-def download_delivery_job(job_id: int):
+def download_delivery_job(
+    job_id: int,
+    authenticated_node_id: int = Depends(require_node),
+):
     with get_db() as conn:
         job = conn.execute(
             """
@@ -571,6 +694,12 @@ def download_delivery_job(job_id: int):
             raise HTTPException(
                 status_code=404,
                 detail="Delivery job not found",
+            )
+
+        if job["edge_node_id"] != authenticated_node_id:
+            raise HTTPException(
+                status_code=403,
+                detail="Node credentials do not match the delivery job",
             )
 
         node = conn.execute(
@@ -620,8 +749,8 @@ def download_delivery_job(job_id: int):
 @app.patch("/delivery-jobs/{job_id}/complete")
 def complete_delivery_job(
     job_id: int,
-    edge_node_id: int = Form(...),
     verified_sha256: str = Form(...),
+    authenticated_node_id: int = Depends(require_node),
 ):
     with get_db() as conn:
         job = conn.execute(
@@ -643,10 +772,10 @@ def complete_delivery_job(
                 detail="Delivery job not found",
             )
 
-        if job["edge_node_id"] != edge_node_id:
+        if job["edge_node_id"] != authenticated_node_id:
             raise HTTPException(
                 status_code=403,
-                detail="Job does not belong to this edge node",
+                detail="Node credentials do not match the delivery job",
             )
 
         if job["status"] != "queued":
@@ -684,8 +813,8 @@ def complete_delivery_job(
 @app.patch("/delivery-jobs/{job_id}/fail")
 def fail_delivery_job(
     job_id: int,
-    edge_node_id: int = Form(...),
-    error_message: str = Form(...),
+    error_message: str = Form(..., min_length=1, max_length=1000),
+    authenticated_node_id: int = Depends(require_node),
 ):
     with get_db() as conn:
         job = conn.execute(
@@ -702,10 +831,10 @@ def fail_delivery_job(
                 detail="Delivery job not found",
             )
 
-        if job["edge_node_id"] != edge_node_id:
+        if job["edge_node_id"] != authenticated_node_id:
             raise HTTPException(
                 status_code=403,
-                detail="Job does not belong to this edge node",
+                detail="Node credentials do not match the delivery job",
             )
 
         if job["status"] != "queued":
@@ -735,7 +864,7 @@ def fail_delivery_job(
         "message": "Delivery marked as failed",
         "job": dict(updated_job),
     }
-@app.patch("/delivery-jobs/{job_id}/retry")
+@app.patch("/delivery-jobs/{job_id}/retry", dependencies=[Depends(require_admin)])
 def retry_delivery_job(job_id: int):
     MAX_RETRIES = 3
 

@@ -9,7 +9,7 @@ def client(tmp_path, monkeypatch):
     monkeypatch.setattr(main, "DB_PATH", tmp_path / "test.db")
     monkeypatch.setattr(main, "STORAGE_DIR", tmp_path / "releases")
 
-    with TestClient(main.app) as test_client:
+    with TestClient(main.app, headers={"Authorization": "Bearer " + "a" * 64}) as test_client:
         yield test_client
 
 

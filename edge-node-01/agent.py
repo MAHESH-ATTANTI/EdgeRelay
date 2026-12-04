@@ -1,17 +1,60 @@
 import requests
 import hashlib
 import time
+import os
 from pathlib import Path
+from urllib.parse import urlparse
 
 # Exponential Backoff Configuration
 INITIAL_RETRY_DELAY = 5
 MAX_RETRY_DELAY = 60
 
-# EdgeRelay server URL
-SERVER_URL = "http://127.0.0.1:8000"
+# EdgeRelay configuration (provided through environment variables)
+SERVER_URL = os.getenv(
+    "EDGERELAY_SERVER_URL",
+    "http://127.0.0.1:8000"
+).rstrip("/")
 
-# Edge node details
-NODE_ID = 1
+NODE_ID = os.getenv("EDGERELAY_NODE_ID")
+NODE_TOKEN = os.getenv("EDGERELAY_NODE_TOKEN")
+
+
+def validate_config():
+    if not NODE_ID or not NODE_ID.isdigit() or int(NODE_ID) <= 0:
+        raise ValueError("EDGERELAY_NODE_ID must be a positive integer")
+
+    if not NODE_TOKEN or len(NODE_TOKEN) < 32:
+        raise ValueError("EDGERELAY_NODE_TOKEN is missing or invalid")
+
+    try:
+        parsed_url = urlparse(SERVER_URL)
+        parsed_url.port  # Validate port syntax and range.
+    except ValueError:
+        raise ValueError("EDGERELAY_SERVER_URL is invalid") from None
+
+    if (
+        parsed_url.scheme not in ("http", "https")
+        or not parsed_url.hostname
+        or not parsed_url.netloc
+        or parsed_url.username is not None
+        or parsed_url.password is not None
+        or parsed_url.query
+        or parsed_url.fragment
+        or any(char.isspace() for char in SERVER_URL)
+    ):
+        raise ValueError("EDGERELAY_SERVER_URL is invalid")
+
+    if (
+        parsed_url.scheme == "http"
+        and parsed_url.hostname not in ("127.0.0.1", "localhost")
+    ):
+        raise ValueError("HTTPS is required for non-local EdgeRelay servers")
+
+    return {
+        "Authorization": f"Bearer {NODE_TOKEN}"
+    }
+
+
 
 # Package storage directory
 PACKAGE_DIR = Path(__file__).parent / "packages"
@@ -21,7 +64,7 @@ PACKAGE_DIR.mkdir(parents=True, exist_ok=True)
 def fetch_pending_jobs():
     url = f"{SERVER_URL}/nodes/{NODE_ID}/pending-jobs"
 
-    response = requests.get(url, timeout=10)
+    response = requests.get(url, headers=validate_config(), timeout=10)
     response.raise_for_status()
 
     return response.json()
@@ -29,7 +72,7 @@ def fetch_pending_jobs():
 def send_heartbeat():
     url = f"{SERVER_URL}/nodes/{NODE_ID}/heartbeat"
 
-    response = requests.post(url, timeout=10)
+    response = requests.post(url, headers=validate_config(), timeout=10)
     response.raise_for_status()
 
     print("Heartbeat sent successfully!")
@@ -74,7 +117,7 @@ def download_package(job):
         destination.unlink()
 
     # Download package from server
-    response = requests.get(url, timeout=30)
+    response = requests.get(url, headers=validate_config(), timeout=30)
     response.raise_for_status()
 
     destination.write_bytes(response.content)
@@ -88,10 +131,8 @@ def report_failure(job_id, error_message):
 
     response = requests.patch(
         url,
-        data={
-            "edge_node_id": NODE_ID,
-            "error_message": error_message
-        },
+        headers=validate_config(),
+        data={"error_message": error_message},
         timeout=10
     )
 
@@ -148,10 +189,8 @@ def process_job(job):
 
     response = requests.patch(
         completion_url,
-        data={
-            "edge_node_id": NODE_ID,
-            "verified_sha256": actual_hash
-        },
+        headers=validate_config(),
+        data={"verified_sha256": actual_hash},
         timeout=10
     )
 
@@ -162,6 +201,7 @@ def process_job(job):
 
 
 if __name__ == "__main__":
+    validate_config()
     print("EdgeRelay Continuous Edge Node Agent started")
 
     heartbeat_interval = 30

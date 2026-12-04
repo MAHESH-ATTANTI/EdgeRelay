@@ -9,7 +9,7 @@ def client(tmp_path, monkeypatch):
     monkeypatch.setattr(main, "DB_PATH", tmp_path / "test.db")
     monkeypatch.setattr(main, "STORAGE_DIR", tmp_path / "releases")
 
-    with TestClient(main.app) as test_client:
+    with TestClient(main.app, headers={"Authorization": "Bearer " + "a" * 64}) as test_client:
         yield test_client
 
 
@@ -31,12 +31,13 @@ def create_test_node(client):
         data={"name": "edge-node-01"},
     )
     assert response.status_code == 201
-    return response.json()["id"]
+    return response.json()
 
 
 def create_test_job(client):
     release = create_test_release(client)
-    node_id = create_test_node(client)
+    node = create_test_node(client)
+    node_id = node["id"]
 
     response = client.post(
         "/delivery-jobs",
@@ -47,22 +48,20 @@ def create_test_job(client):
     )
     assert response.status_code == 201
 
-    return response.json(), release, node_id
+    return response.json(), release, node_id, node["node_token"]
 
 
-def fail_test_job(client, job_id, node_id):
+def fail_test_job(client, job_id, node_token):
     response = client.patch(
         f"/delivery-jobs/{job_id}/fail",
-        data={
-            "edge_node_id": node_id,
-            "error_message": "Temporary download failure",
-        },
+        data={"error_message": "Temporary download failure"},
+        headers={"Authorization": f"Bearer {node_token}"},
     )
     assert response.status_code == 200
     return response.json()
 
 def test_successful_delivery_job_retry(client):
-    job, release, node_id = create_test_job(client)
+    job, release, node_id, node_token = create_test_job(client)
 
     # First bring the node online
     client.patch(
@@ -71,7 +70,7 @@ def test_successful_delivery_job_retry(client):
     )
 
     # Then mark the delivery job as failed
-    fail_test_job(client, job["id"], node_id)
+    fail_test_job(client, job["id"], node_token)
 
     # Retry the failed job
     response = client.patch(
@@ -85,9 +84,9 @@ def test_successful_delivery_job_retry(client):
     assert response.json()["job"]["error_message"] is None
 
 def test_retry_failed_job_while_node_offline(client):
-    job, release, node_id = create_test_job(client)
+    job, release, node_id, node_token = create_test_job(client)
 
-    fail_test_job(client, job["id"], node_id)
+    fail_test_job(client, job["id"], node_token)
 
     response = client.patch(
         f"/delivery-jobs/{job['id']}/retry"
@@ -99,7 +98,7 @@ def test_retry_failed_job_while_node_offline(client):
     )
 
 def test_queued_job_cannot_be_retried(client):
-    job, release, node_id = create_test_job(client)
+    job, release, node_id, node_token = create_test_job(client)
 
     response = client.patch(
         f"/delivery-jobs/{job['id']}/retry"
@@ -109,7 +108,7 @@ def test_queued_job_cannot_be_retried(client):
     assert response.json()["detail"] == "Only failed jobs can be retried"
 
 def test_retry_rejected_after_maximum_retries(client):
-    job, release, node_id = create_test_job(client)
+    job, release, node_id, node_token = create_test_job(client)
 
     client.patch(
         f"/nodes/{node_id}/status",
@@ -117,7 +116,7 @@ def test_retry_rejected_after_maximum_retries(client):
     )
 
     for attempt in range(3):
-        fail_test_job(client, job["id"], node_id)
+        fail_test_job(client, job["id"], node_token)
 
         if attempt < 2:
             retry_response = client.patch(
